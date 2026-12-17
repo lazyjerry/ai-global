@@ -67,6 +67,12 @@ declare -a INTERACTIVE_MENU_ITEMS=(
   "17|global|disable|target|停用 skill/分類"
   "18|global|enable|target|啟用 skill/分類"
   "19|global|prune-backups||清理備份資料夾"
+  "40|global|list-plugins||列出 plugins"
+  "41|global|add-plugin|plugin|新增 plugin"
+  "42|global|remove-plugin|plugin|移除 plugin"
+  "43|global|update-plugins||更新 plugins"
+  "44|global|sync-plugins||補裝缺少的 plugin"
+  "45|global|adopt-plugins||收進獨立安裝的 plugin"
   "21|project|update||更新 symlink"
   "22|project|list||列出支援工具"
   "23|project|relink||重建 symlink"
@@ -83,6 +89,12 @@ declare -a INTERACTIVE_MENU_ITEMS=(
   "34|project|render-skills||重建 skills 投影"
   "35|project|disable|target|停用 skill/分類"
   "36|project|enable|target|啟用 skill/分類"
+  "50|project|list-plugins||列出 plugins"
+  "51|project|add-plugin|plugin|新增 plugin"
+  "52|project|remove-plugin|plugin|移除 plugin"
+  "53|project|update-plugins||更新 plugins"
+  "54|project|sync-plugins||補裝缺少的 plugin"
+  "55|project|adopt-plugins||收進獨立安裝的 plugin"
 )
 
 # 顏色
@@ -143,6 +155,7 @@ format_menu_command() {
     repo) echo "$prefix $cmd <user/repo>" ;;
     name) echo "$prefix $cmd <name>" ;;
     target) echo "$prefix $cmd <name|分類路徑>" ;;
+    plugin) echo "$prefix $cmd <plugin@marketplace>" ;;
     *) echo "$prefix $cmd" ;;
   esac
 }
@@ -212,8 +225,19 @@ show_help() {
   echo -e "  ${GRAY}各工具讀的 .ai-global/skills/ 只是扁平的 symlink 投影層；要編輯請改 v-skills 那份。${NC}"
   echo -e "  ${GRAY}同名 skill 可共存於不同分類，但只能有一個啟用。停用清單: .ai-global/disable-skills.md${NC}"
   echo ""
+  echo -e "${BLUE}Plugins（claude、codex、agy）:${NC}"
+  echo -e "  ${GREEN}list-plugins, -lp${NC}        列出受管理與獨立安裝的 plugin"
+  echo -e "  ${GREEN}add-plugin <plugin@mp>${NC}   安裝到有設定的工具並記入清單（--tool a,b 指定工具，--marketplace <來源> 指定來源）"
+  echo -e "  ${GREEN}remove-plugin <plugin@mp>${NC} 只從 ai-global 裝過的工具移除（--tool 指定工具）"
+  echo -e "  ${GREEN}update-plugins [plugin@mp]${NC} 更新受管理的 plugin"
+  echo -e "  ${GREEN}sync-plugins${NC}             依清單補裝缺少的 plugin，不移除任何東西"
+  echo -e "  ${GREEN}adopt-plugins${NC}            把獨立安裝的 plugin 收進清單（只寫清單，不重裝）"
+  echo -e "  ${GRAY}清單: .ai-global/plugins.md。各工具自行安裝的 plugin 視為獨立安裝，ai-global 只顯示、不移除。${NC}"
+  echo -e "  ${GRAY}已安裝（含同名或同 repository）的 plugin 會提示並略過。變更類指令可加 --dry-run 只列出指令。${NC}"
+  echo -e "  ${GRAY}專案模式只支援 claude（--scope project），codex 與 agy 沒有專案範圍會略過。${NC}"
+  echo ""
   echo -e "${BLUE}選項:${NC}"
-  echo -e "  ${GREEN}-p, --project${NC}       在目前目錄執行（支援: update, list, list-*, relink, unlink, add-*, disable, enable）"
+  echo -e "  ${GREEN}-p, --project${NC}       在目前目錄執行（支援: update, list, list-*, relink, unlink, add-*, disable, enable, *-plugin(s)）"
   echo ""
   echo -e "${BLUE}系統指令:${NC}"
   echo -e "  ${GREEN}upgrade, -u${NC}         升級至最新版本"
@@ -582,7 +606,9 @@ supports_project_mode() {
     add-skill | add-rule | add-command | \
     update-skills | remove-skill | \
     render-skills | -rs | --render-skills | \
-    disable | enable)
+    disable | enable | \
+    list-plugins | -lp | --list-plugins | \
+    add-plugin | remove-plugin | update-plugins | sync-plugins | adopt-plugins)
       return 0
       ;;
     *)
@@ -2944,6 +2970,1014 @@ remove_skill() {
   log_ok "已移除 $owner/$repo 的 ${#rels[@]} 個 skill（清除 $dropped 筆安裝紀錄）"
 }
 
+# ============================================================================
+# Plugins：以 .ai-global/plugins.md 記錄由 ai-global 管理的 plugin，
+# 透過各工具自己的 plugin 指令安裝、更新、移除，不直接改各工具的登記檔。
+# 各工具用原生指令自行安裝的 plugin 稱為「獨立安裝」，ai-global 只顯示、不移除。
+# 支援 claude、codex、agy；專案模式只有 claude 有專案範圍（--scope project）。
+# ============================================================================
+
+declare -a PLUGIN_TOOLS=(claude codex agy)
+declare -a PLUGIN_TARGETS=()
+PLUGIN_DRY_RUN=false
+PLUGIN_CMD_OUT=""
+# 本次指令帶入的 --marketplace 來源（dry-run 時不寫入清單，但解析來源仍要用到）
+PLUGIN_MP_OVERRIDE_NAME=""
+PLUGIN_MP_OVERRIDE_SRC=""
+
+# 解析各工具 JSON 輸出的 node 程式；第一個參數是操作名稱
+PLUGIN_JS='
+const fs = require("fs");
+// 下游（例如 grep -q）提早關閉管線時安靜結束
+process.stdout.on("error", () => process.exit(0));
+const [op, ...a] = process.argv.slice(1);
+const readStdin = () => { try { return JSON.parse(fs.readFileSync(0, "utf8") || "null"); } catch (e) { return null; } };
+const readFile = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch (e) { return null; } };
+const out = (l) => process.stdout.write(l + "\n");
+switch (op) {
+  case "claude-installed": {
+    for (const p of readStdin() || []) {
+      if (!p || !p.id || /@(builtin|inline)$/.test(p.id) || p.scope === "session") continue;
+      out([p.id, p.scope || "", p.projectPath || ""].join("\t"));
+    }
+    break;
+  }
+  case "claude-marketplaces": {
+    for (const m of readStdin() || []) {
+      if (m && m.name) out([m.name, m.repo || m.url || m.path || ""].join("\t"));
+    }
+    break;
+  }
+  case "codex-marketplaces": {
+    for (const m of (readStdin() || {}).marketplaces || []) {
+      if (m && m.name) out([m.name, (m.marketplaceSource && m.marketplaceSource.source) || ""].join("\t"));
+    }
+    break;
+  }
+  case "codex-installed": {
+    for (const p of (readStdin() || {}).installed || []) if (p && p.pluginId) out(p.pluginId);
+    break;
+  }
+  case "agy-installed": {
+    for (const p of readStdin() || []) {
+      if (p && p.name) out([p.name, p.source || "", p.path || "", p.enabled === false ? "disabled" : "enabled"].join("\t"));
+    }
+    break;
+  }
+  case "field": {
+    const j = readStdin() || {};
+    out(j[a[0]] == null ? "" : String(j[a[0]]));
+    break;
+  }
+  case "mp-entry": {
+    const j = readFile(a[0]);
+    if (!j) process.exit(2);
+    const p = (j.plugins || []).find((x) => x && x.name === a[1]);
+    if (!p) process.exit(3);
+    const s = p.source;
+    if (typeof s === "string") out(["path", s].join("\t"));
+    else if (s && s.source === "github") out(["git", "https://github.com/" + s.repo + ".git", s.path || ""].join("\t"));
+    else if (s && (s.source === "url" || s.source === "git" || s.source === "git-subdir")) out(["git", s.url, s.path || ""].join("\t"));
+    else out("unsupported");
+    break;
+  }
+  case "repository": {
+    for (const f of a) {
+      const j = readFile(f);
+      const r = j && j.repository;
+      const v = typeof r === "string" ? r : (r && r.url) || "";
+      if (v) {
+        out(v);
+        process.exit(0);
+      }
+    }
+    out("");
+    break;
+  }
+}
+'
+
+plugin_js() {
+  node -e "$PLUGIN_JS" "$@"
+}
+
+plugin_require_node() {
+  command -v node > /dev/null 2>&1 && return 0
+  log_error "plugin 管理需要 node（用來解析各工具的 JSON 輸出）"
+  return 1
+}
+
+# ---- 逗號分隔清單
+
+csv_has() {
+  [[ ",$1," == *",$2,"* ]]
+}
+
+csv_add() {
+  if csv_has "$1" "$2"; then
+    echo "$1"
+  elif [[ -z "$1" ]]; then
+    echo "$2"
+  else
+    echo "$1,$2"
+  fi
+}
+
+csv_del() {
+  local out="" item
+  local IFS=','
+  for item in $1; do
+    [[ -z "$item" || "$item" == "$2" ]] && continue
+    out="${out:+$out,}$item"
+  done
+  echo "$out"
+}
+
+# ---- 清單檔 plugins.md
+
+plugins_manifest_path() {
+  echo "$RUN_BASE_DIR/.ai-global/plugins.md"
+}
+
+plugins_manifest_init() {
+  local file
+  file=$(plugins_manifest_path)
+  [[ -f "$file" ]] && return 0
+  mkdir -p "$(dirname "$file")"
+  cat > "$file" << 'EOF'
+# ai-global plugins 清單：記錄由 ai-global 管理的 plugin，可手動編輯
+# marketplace|<名稱>|<來源：owner/repo、git URL 或本機路徑>
+# plugin|<plugin@marketplace>|<由 ai-global 裝上的工具，逗號分隔>
+EOF
+}
+
+plugins_manifest_validate() {
+  local file
+  file=$(plugins_manifest_path)
+  [[ -f "$file" ]] || return 0
+
+  local re_mp='^marketplace[|][^|]+[|][^|]+$'
+  local re_plugin='^plugin[|][^|@]+@[^|@]+[|][a-z,]*$'
+  local n=0 line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    [[ -z "${line// /}" || "$line" == \#* ]] && continue
+    [[ "$line" =~ $re_mp ]] && continue
+    [[ "$line" =~ $re_plugin ]] && continue
+    log_error "plugins.md 第 $n 行格式錯誤: $line"
+    log_info "格式: marketplace|<名稱>|<來源> 或 plugin|<plugin@marketplace>|<工具,...>"
+    return 1
+  done < "$file"
+}
+
+# 輸出受管理的 plugin：id<TAB>工具
+plugins_manifest_plugins() {
+  local file
+  file=$(plugins_manifest_path)
+  [[ -f "$file" ]] || return 0
+  awk -F'|' '$1 == "plugin" { print $2 "\t" $3 }' "$file"
+}
+
+plugins_manifest_tools() {
+  local file
+  file=$(plugins_manifest_path)
+  [[ -f "$file" ]] || return 0
+  awk -F'|' -v id="$1" '$1 == "plugin" && $2 == id { print $3; exit }' "$file"
+}
+
+plugins_manifest_mp_source() {
+  local file
+  file=$(plugins_manifest_path)
+  [[ -f "$file" ]] || return 0
+  awk -F'|' -v mp="$1" '$1 == "marketplace" && $2 == mp { print $3; exit }' "$file"
+}
+
+# upsert：同一行原地取代，沒有就附加；kind 為 plugin 且值為空時刪除該行
+plugins_manifest_upsert() {
+  local kind="$1" key="$2" value="$3"
+  plugins_manifest_init
+  local file tmp
+  file=$(plugins_manifest_path)
+  tmp="${file}.tmp.$$"
+  awk -F'|' -v kind="$kind" -v key="$key" -v value="$value" '
+    BEGIN { OFS = "|" }
+    $1 == kind && $2 == key {
+      if (!found && value != "") print kind, key, value
+      found = 1
+      next
+    }
+    { print }
+    END { if (!found && value != "") print kind, key, value }
+  ' "$file" > "$tmp" && mv -- "$tmp" "$file"
+}
+
+plugins_manifest_set_tools() {
+  plugins_manifest_upsert plugin "$1" "$2"
+}
+
+plugins_manifest_set_mp() {
+  plugins_manifest_upsert marketplace "$1" "$2"
+}
+
+# ---- 工具判斷
+
+plugin_tool_config_dir() {
+  case "$1" in
+    claude) echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ;;
+    codex) echo "${CODEX_HOME:-$HOME/.codex}" ;;
+    agy) echo "$HOME/.gemini" ;;
+  esac
+}
+
+plugin_tool_supports_project() {
+  [[ "$1" == "claude" ]]
+}
+
+plugin_scope() {
+  if [[ "$PROJECT_MODE" == true ]]; then echo "project"; else echo "user"; fi
+}
+
+plugin_is_known_tool() {
+  local t
+  for t in "${PLUGIN_TOOLS[@]}"; do
+    [[ "$t" == "$1" ]] && return 0
+  done
+  return 1
+}
+
+# 「有設定」：指令存在，且全域看工具設定目錄、專案模式看專案裡的 .claude/
+plugin_tool_configured() {
+  local tool="$1"
+  command -v "$tool" > /dev/null 2>&1 || return 1
+  if [[ "$PROJECT_MODE" == true ]]; then
+    plugin_tool_supports_project "$tool" && [[ -d "$RUN_BASE_DIR/.$tool" ]]
+    return
+  fi
+  [[ -d "$(plugin_tool_config_dir "$tool")" ]]
+}
+
+# 指令存在且支援目前模式；不符時印出原因
+plugin_tool_usable() {
+  local tool="$1"
+  if ! command -v "$tool" > /dev/null 2>&1; then
+    log_warn "$tool: 找不到 $tool 指令，略過"
+    return 1
+  fi
+  if [[ "$PROJECT_MODE" == true ]] && ! plugin_tool_supports_project "$tool"; then
+    log_warn "$tool: 不支援專案範圍，略過"
+    return 1
+  fi
+  return 0
+}
+
+# 依 --tool 或「有設定的工具」決定目標，結果放在 PLUGIN_TARGETS
+plugin_resolve_targets() {
+  local tool_opt="$1"
+  local tool
+  PLUGIN_TARGETS=()
+
+  if [[ -n "$tool_opt" ]]; then
+    local IFS=','
+    local -a wanted=($tool_opt)
+    unset IFS
+    for tool in "${wanted[@]}"; do
+      if ! plugin_is_known_tool "$tool"; then
+        log_error "不支援的工具: ${tool}（可用: ${PLUGIN_TOOLS[*]}）"
+        return 1
+      fi
+      plugin_tool_usable "$tool" && PLUGIN_TARGETS+=("$tool")
+    done
+  else
+    for tool in "${PLUGIN_TOOLS[@]}"; do
+      if [[ "$PROJECT_MODE" == true ]] && ! plugin_tool_supports_project "$tool"; then
+        command -v "$tool" > /dev/null 2>&1 && log_warn "$tool: 不支援專案範圍，略過"
+        continue
+      fi
+      plugin_tool_configured "$tool" && PLUGIN_TARGETS+=("$tool")
+    done
+  fi
+
+  if [[ ${#PLUGIN_TARGETS[@]} -eq 0 ]]; then
+    log_warn "沒有可用的工具"
+    return 1
+  fi
+}
+
+plugin_check_id() {
+  local re='^[^@|/[:space:]]+@[^@|/[:space:]]+$'
+  [[ "$1" =~ $re ]] && return 0
+  log_error "plugin 要寫成 <plugin>@<marketplace>: ${1:-（未指定）}"
+  return 1
+}
+
+# 執行外部指令；dry-run 只印出指令。輸出存在 PLUGIN_CMD_OUT
+run_plugin_cmd() {
+  if [[ "$PLUGIN_DRY_RUN" == true ]]; then
+    echo "  [dry-run] $*"
+    PLUGIN_CMD_OUT=""
+    return 0
+  fi
+  PLUGIN_CMD_OUT=$("$@" 2>&1)
+}
+
+plugin_report_cmd_failure() {
+  log_error "$1"
+  [[ -n "$PLUGIN_CMD_OUT" ]] && echo "$PLUGIN_CMD_OUT" | tail -5 | sed 's/^/    /'
+}
+
+# ---- 讀取各工具的安裝狀態（一律透過 CLI，設定目錄可能被環境變數換掉）
+
+plugin_claude_rows() {
+  claude plugin list --json 2> /dev/null | plugin_js claude-installed
+}
+
+plugin_agy_rows() {
+  agy plugin list --json 2> /dev/null | plugin_js agy-installed
+}
+
+plugin_tool_marketplaces() {
+  case "$1" in
+    claude) claude plugin marketplace list --json 2> /dev/null | plugin_js claude-marketplaces ;;
+    codex) codex plugin marketplace list --json 2> /dev/null | plugin_js codex-marketplaces ;;
+  esac
+}
+
+# 輸出目前範圍已安裝的 plugin：claude／codex 是 id，agy 是名稱（agy 不記 marketplace）
+# 第二個參數為 with-user 時，專案模式下的 claude 連 user scope 一起列
+plugin_installed_ids() {
+  local tool="$1" with_user="${2:-}"
+  case "$tool" in
+    claude)
+      local id scope project_path
+      while IFS=$'\t' read -r id scope project_path; do
+        [[ -z "$id" ]] && continue
+        if [[ "$PROJECT_MODE" == true ]]; then
+          if [[ "$scope" == "project" || "$scope" == "local" ]] && [[ "$project_path" == "$RUN_BASE_DIR" ]]; then
+            echo "$id"
+          elif [[ "$with_user" == "with-user" && "$scope" == "user" ]]; then
+            echo "$id"
+          fi
+        elif [[ "$scope" == "user" ]]; then
+          echo "$id"
+        fi
+      done < <(plugin_claude_rows)
+      ;;
+    codex)
+      local mp
+      while IFS=$'\t' read -r mp _; do
+        [[ -z "$mp" ]] && continue
+        codex plugin list -m "$mp" --json 2> /dev/null | plugin_js codex-installed
+      done < <(plugin_tool_marketplaces codex)
+      ;;
+    agy)
+      plugin_agy_rows | cut -f1
+      ;;
+  esac
+}
+
+plugin_key_for_tool() {
+  if [[ "$1" == "agy" ]]; then echo "${2%@*}"; else echo "$2"; fi
+}
+
+plugin_is_installed() {
+  local tool="$1" id="$2"
+  if [[ "$tool" == "codex" ]]; then
+    # 只查 id 所屬的 marketplace：比逐一列舉快，也不受全量列表卡在遠端 marketplace 影響
+    codex plugin list -m "${id#*@}" --json 2> /dev/null | plugin_js codex-installed | grep -qxF -- "$id"
+    return
+  fi
+  plugin_installed_ids "$tool" | grep -qxF -- "$(plugin_key_for_tool "$tool" "$id")"
+}
+
+# ---- marketplace 來源
+
+# 依序找：本次 --marketplace、plugins.md、claude 與 codex 已登記的 marketplace
+plugin_mp_source() {
+  local mp="$1" src tool
+  if [[ -n "$PLUGIN_MP_OVERRIDE_SRC" && "$PLUGIN_MP_OVERRIDE_NAME" == "$mp" ]]; then
+    echo "$PLUGIN_MP_OVERRIDE_SRC"
+    return 0
+  fi
+  src=$(plugins_manifest_mp_source "$mp")
+  if [[ -n "$src" ]]; then
+    echo "$src"
+    return 0
+  fi
+  for tool in claude codex; do
+    command -v "$tool" > /dev/null 2>&1 || continue
+    src=$(plugin_tool_marketplaces "$tool" | awk -F'\t' -v m="$mp" '$1 == m { print $2; exit }')
+    if [[ -n "$src" ]]; then
+      echo "$src"
+      return 0
+    fi
+  done
+  return 1
+}
+
+plugin_ensure_marketplace() {
+  local tool="$1" mp="$2"
+  plugin_tool_marketplaces "$tool" | cut -f1 | grep -qxF -- "$mp" && return 0
+
+  local src
+  if ! src=$(plugin_mp_source "$mp"); then
+    log_error "$tool: 找不到 marketplace $mp 的來源，請用 --marketplace <來源> 指定"
+    return 1
+  fi
+  src=$(expand_source_path "$src")
+
+  local -a cmd=("$tool" plugin marketplace add "$src")
+  [[ "$tool" == "claude" ]] && cmd+=(--scope "$(plugin_scope)")
+  if ! run_plugin_cmd "${cmd[@]}" --json; then
+    plugin_report_cmd_failure "$tool: 新增 marketplace $mp 失敗"
+    return 1
+  fi
+  log_info "$tool: 已新增 marketplace $mp"
+}
+
+# ---- agy：沒有自訂 marketplace，改從 marketplace 來源找出 plugin 目錄再安裝
+
+plugin_sources_dir() {
+  echo "$HOME/.ai-global/plugin-sources"
+}
+
+# clone 或更新到 dir，成功時輸出 dir；log 一律寫到 stderr
+plugin_git_checkout() {
+  local dir="$1" url="$2"
+  if [[ -d "$dir/.git" ]]; then
+    git -C "$dir" pull --ff-only -q > /dev/null 2>&1 || log_warn "更新 $(beautify_dir "$dir") 失敗，沿用現有版本" >&2
+  else
+    mkdir -p "$(dirname "$dir")"
+    if ! git clone --depth 1 -q "$url" "$dir" > /dev/null 2>&1; then
+      log_error "無法取得 $url" >&2
+      return 1
+    fi
+  fi
+  echo "$dir"
+}
+
+# marketplace 來源 → 本機根目錄（本機路徑直接用，其餘 clone 到 plugin-sources）
+plugin_source_checkout() {
+  local mp="$1" src="$2"
+  local path
+  path=$(expand_source_path "$src")
+  if [[ -d "$path" ]]; then
+    echo "$path"
+    return 0
+  fi
+  local url="$src"
+  local re_repo='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+  [[ "$src" =~ $re_repo ]] && url="https://github.com/$src.git"
+  plugin_git_checkout "$(plugin_sources_dir)/$mp" "$url"
+}
+
+# 輸出 agy plugin install 的目標：agy 內建 marketplace 用 id，其餘是本機目錄
+plugin_agy_target() {
+  local id="$1"
+  local name="${id%@*}" mp="${id#*@}"
+
+  if [[ "$mp" == antigravity-plugins-* ]]; then
+    echo "$id"
+    return 0
+  fi
+
+  local src root
+  if ! src=$(plugin_mp_source "$mp"); then
+    log_error "agy: 找不到 marketplace $mp 的來源，請用 --marketplace <來源> 指定" >&2
+    return 1
+  fi
+  root=$(plugin_source_checkout "$mp" "$src") || return 1
+
+  local entry rc
+  entry=$(plugin_js mp-entry "$root/.claude-plugin/marketplace.json" "$name")
+  rc=$?
+  if [[ $rc -eq 2 ]]; then
+    log_error "agy: 讀不到 $mp 的 .claude-plugin/marketplace.json" >&2
+    return 1
+  elif [[ $rc -ne 0 ]]; then
+    log_error "agy: marketplace $mp 裡沒有 $name" >&2
+    return 1
+  fi
+
+  local kind a b dir
+  IFS=$'\t' read -r kind a b <<< "$entry"
+  case "$kind" in
+    path)
+      dir="$root/${a#./}"
+      ;;
+    git)
+      local checkout
+      checkout=$(plugin_git_checkout "$(plugin_sources_dir)/$mp--$name" "$a") || return 1
+      dir="$checkout/${b#./}"
+      ;;
+    *)
+      log_error "agy: 不支援 $id 的 source 格式" >&2
+      return 1
+      ;;
+  esac
+  dir="${dir%/}"
+  if [[ ! -d "$dir" ]]; then
+    log_error "agy: 找不到 plugin 目錄 $(beautify_dir "$dir")" >&2
+    return 1
+  fi
+  echo "$dir"
+}
+
+plugin_normalize_repo() {
+  local repo
+  repo=$(echo "$1" | tr '[:upper:]' '[:lower:]')
+  repo="${repo#git+}"
+  repo="${repo#https://github.com/}"
+  repo="${repo#http://github.com/}"
+  repo="${repo#git@github.com:}"
+  repo="${repo%/}"
+  repo="${repo%.git}"
+  echo "$repo"
+}
+
+# 依序取第一個有寫 repository 的檔；plugin 就是 marketplace 本身時，只有 marketplace.json 有寫
+plugin_dir_repository() {
+  plugin_js repository "$1/.claude-plugin/plugin.json" "$1/plugin.json" "$1/.antigravity-plugin/plugin.json" "$1/.claude-plugin/marketplace.json"
+}
+
+# ---- 重複判斷：命中時輸出原因並回傳 0
+
+plugin_dup_reason() {
+  local tool="$1" id="$2"
+  local key
+  key=$(plugin_key_for_tool "$tool" "$id")
+
+  if plugin_is_installed "$tool" "$id"; then
+    if [[ "$tool" == "agy" ]]; then
+      echo "已有同名的 plugin ${key}（agy 只記名稱）"
+    else
+      echo "已經安裝"
+    fi
+    return 0
+  fi
+  if [[ "$tool" == "claude" && "$PROJECT_MODE" == true ]] && plugin_installed_ids claude with-user | grep -qxF -- "$id"; then
+    echo "已在 user scope 安裝"
+    return 0
+  fi
+  return 1
+}
+
+# agy：同一個 repository 換了名字也算重複
+plugin_agy_repo_dup() {
+  local dir="$1"
+  [[ -d "$dir" ]] || return 1
+  local repo
+  repo=$(plugin_normalize_repo "$(plugin_dir_repository "$dir")")
+  [[ -z "$repo" ]] && return 1
+
+  local name _source path _enabled other
+  while IFS=$'\t' read -r name _source path _enabled; do
+    [[ -z "$path" ]] && continue
+    other=$(plugin_normalize_repo "$(plugin_dir_repository "$path")")
+    if [[ "$other" == "$repo" ]]; then
+      echo "與已安裝的 $name 來自同一個 repository（${repo}）"
+      return 0
+    fi
+  done < <(plugin_agy_rows)
+  return 1
+}
+
+# ---- 安裝與移除單一工具
+
+# 不做重複判斷，直接安裝並確認；agy_target 只有 agy 用
+plugin_do_install() {
+  local tool="$1" id="$2" agy_target="$3"
+  local mp="${id#*@}"
+
+  case "$tool" in
+    claude)
+      plugin_ensure_marketplace claude "$mp" || return 1
+      run_plugin_cmd claude plugin install "$id" --scope "$(plugin_scope)" --json
+      ;;
+    codex)
+      plugin_ensure_marketplace codex "$mp" || return 1
+      run_plugin_cmd codex plugin add "$id" --json
+      ;;
+    agy)
+      if [[ -z "$agy_target" ]]; then
+        agy_target=$(plugin_agy_target "$id") || return 1
+      fi
+      run_plugin_cmd agy plugin install "$agy_target"
+      ;;
+  esac
+  if [[ $? -ne 0 ]]; then
+    plugin_report_cmd_failure "$tool: 安裝 $id 失敗"
+    return 1
+  fi
+  [[ "$PLUGIN_DRY_RUN" == true ]] && return 0
+
+  if ! plugin_is_installed "$tool" "$id"; then
+    plugin_report_cmd_failure "$tool: 安裝 $id 後查不到，視為失敗"
+    return 1
+  fi
+  log_ok "$tool: 已安裝 $id"
+}
+
+# 回傳 0 安裝成功、1 失敗、2 重複而略過
+plugin_install_one() {
+  local tool="$1" id="$2"
+  local reason
+  if reason=$(plugin_dup_reason "$tool" "$id"); then
+    log_warn "$tool: $id ${reason}，不重複安裝"
+    return 2
+  fi
+
+  local agy_target=""
+  if [[ "$tool" == "agy" ]]; then
+    agy_target=$(plugin_agy_target "$id") || return 1
+    if reason=$(plugin_agy_repo_dup "$agy_target"); then
+      log_warn "$tool: $id ${reason}，不重複安裝"
+      return 2
+    fi
+  fi
+
+  plugin_do_install "$tool" "$id" "$agy_target"
+}
+
+plugin_do_uninstall() {
+  local tool="$1" id="$2"
+  case "$tool" in
+    claude) run_plugin_cmd claude plugin uninstall "$id" --scope "$(plugin_scope)" --json ;;
+    codex) run_plugin_cmd codex plugin remove "$id" --json ;;
+    agy) run_plugin_cmd agy plugin uninstall "${id%@*}" ;;
+  esac
+  if [[ $? -ne 0 ]]; then
+    plugin_report_cmd_failure "$tool: 移除 $id 失敗"
+    return 1
+  fi
+  [[ "$PLUGIN_DRY_RUN" == true ]] && return 0
+
+  # codex 與 agy 移除不存在的 plugin 也回傳成功，事後再查一次
+  if plugin_is_installed "$tool" "$id"; then
+    plugin_report_cmd_failure "$tool: 移除 $id 後仍查得到，視為失敗"
+    return 1
+  fi
+  log_ok "$tool: 已移除 $id"
+}
+
+# ---- 指令
+
+# 解析 plugin 指令共用的參數，結果放在 PLUGIN_ARG_*
+plugin_parse_args() {
+  PLUGIN_ARG_ID=""
+  PLUGIN_ARG_TOOLS=""
+  PLUGIN_ARG_MP=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --tool | --tools)
+        PLUGIN_ARG_TOOLS="$2"
+        shift 2
+        ;;
+      --tool=* | --tools=*)
+        PLUGIN_ARG_TOOLS="${1#*=}"
+        shift
+        ;;
+      --marketplace)
+        PLUGIN_ARG_MP="$2"
+        shift 2
+        ;;
+      --marketplace=*)
+        PLUGIN_ARG_MP="${1#*=}"
+        shift
+        ;;
+      --dry-run)
+        PLUGIN_DRY_RUN=true
+        shift
+        ;;
+      -*)
+        log_error "未知的選項: $1"
+        return 1
+        ;;
+      *)
+        if [[ -n "$PLUGIN_ARG_ID" ]]; then
+          log_error "一次只能指定一個 plugin: $1"
+          return 1
+        fi
+        PLUGIN_ARG_ID="$1"
+        shift
+        ;;
+    esac
+  done
+}
+
+plugin_command_prelude() {
+  plugin_parse_args "$@" || return 1
+  plugin_require_node || return 1
+  plugins_manifest_validate || return 1
+  log_context_info "$RUN_BASE_DIR/.ai-global"
+  [[ "$PLUGIN_DRY_RUN" == true ]] && log_info "dry-run：只列出要執行的指令，不會變更任何東西"
+  return 0
+}
+
+add_plugin() {
+  plugin_command_prelude "$@" || return 1
+  local id="$PLUGIN_ARG_ID"
+  plugin_check_id "$id" || return 1
+
+  if [[ -n "$PLUGIN_ARG_MP" ]]; then
+    PLUGIN_MP_OVERRIDE_NAME="${id#*@}"
+    PLUGIN_MP_OVERRIDE_SRC="$PLUGIN_ARG_MP"
+    [[ "$PLUGIN_DRY_RUN" != true ]] && plugins_manifest_set_mp "${id#*@}" "$PLUGIN_ARG_MP"
+  fi
+
+  plugin_resolve_targets "$PLUGIN_ARG_TOOLS" || return 1
+
+  local managed tool rc failed=0
+  managed=$(plugins_manifest_tools "$id")
+  for tool in "${PLUGIN_TARGETS[@]}"; do
+    if csv_has "$managed" "$tool"; then
+      log_info "$tool: $id 已由 ai-global 管理，略過（缺少時請執行 sync-plugins）"
+      continue
+    fi
+    plugin_install_one "$tool" "$id"
+    rc=$?
+    if [[ $rc -eq 0 ]]; then
+      managed=$(csv_add "$managed" "$tool")
+    elif [[ $rc -eq 1 ]]; then
+      failed=1
+    fi
+  done
+
+  [[ "$PLUGIN_DRY_RUN" != true ]] && plugins_manifest_set_tools "$id" "$managed"
+  echo ""
+  return $failed
+}
+
+remove_plugin() {
+  plugin_command_prelude "$@" || return 1
+  local id="$PLUGIN_ARG_ID"
+  plugin_check_id "$id" || return 1
+
+  local managed
+  managed=$(plugins_manifest_tools "$id")
+  if [[ -z "$managed" ]]; then
+    log_warn "$id 不是由 ai-global 管理的 plugin，不會移除（獨立安裝的 plugin 請用各工具自己的指令移除）"
+    echo ""
+    return 1
+  fi
+
+  local tool failed=0
+  local IFS=','
+  local -a tools=($managed)
+  unset IFS
+  if [[ -n "$PLUGIN_ARG_TOOLS" ]]; then
+    local wanted
+    IFS=',' read -ra wanted <<< "$PLUGIN_ARG_TOOLS"
+    tools=()
+    for tool in "${wanted[@]}"; do
+      if csv_has "$managed" "$tool"; then
+        tools+=("$tool")
+      else
+        log_warn "$tool: $id 不是由 ai-global 安裝，略過"
+      fi
+    done
+  fi
+
+  for tool in "${tools[@]}"; do
+    plugin_tool_usable "$tool" || continue
+    if plugin_is_installed "$tool" "$id"; then
+      if ! plugin_do_uninstall "$tool" "$id"; then
+        failed=1
+        continue
+      fi
+    else
+      log_info "$tool: $id 已不在，只更新清單"
+    fi
+    managed=$(csv_del "$managed" "$tool")
+  done
+
+  [[ "$PLUGIN_DRY_RUN" != true ]] && plugins_manifest_set_tools "$id" "$managed"
+  echo ""
+  return $failed
+}
+
+sync_plugins() {
+  plugin_command_prelude "$@" || return 1
+
+  local id tools tool installed=0 ok=0 failed=0
+  while IFS=$'\t' read -r id tools; do
+    [[ -z "$id" ]] && continue
+    local -a list=()
+    IFS=',' read -ra list <<< "$tools"
+    for tool in "${list[@]}"; do
+      [[ -n "$PLUGIN_ARG_TOOLS" ]] && ! csv_has "$PLUGIN_ARG_TOOLS" "$tool" && continue
+      plugin_tool_usable "$tool" || continue
+      if plugin_is_installed "$tool" "$id"; then
+        ok=$((ok + 1))
+        continue
+      fi
+      log_info "$tool: 缺少 ${id}，補裝"
+      if plugin_do_install "$tool" "$id" ""; then
+        installed=$((installed + 1))
+      else
+        failed=$((failed + 1))
+      fi
+    done
+  done < <(plugins_manifest_plugins)
+
+  echo ""
+  log_info "補裝 $installed 個，$ok 個已安裝，$failed 個失敗"
+  echo ""
+  [[ $failed -eq 0 ]]
+}
+
+update_plugins() {
+  plugin_command_prelude "$@" || return 1
+
+  local id tools tool failed=0 upgraded_mps=""
+  while IFS=$'\t' read -r id tools; do
+    [[ -z "$id" ]] && continue
+    [[ -n "$PLUGIN_ARG_ID" && "$PLUGIN_ARG_ID" != "$id" ]] && continue
+    local mp="${id#*@}"
+    local -a list=()
+    IFS=',' read -ra list <<< "$tools"
+    for tool in "${list[@]}"; do
+      [[ -n "$PLUGIN_ARG_TOOLS" ]] && ! csv_has "$PLUGIN_ARG_TOOLS" "$tool" && continue
+      plugin_tool_usable "$tool" || continue
+      if ! plugin_is_installed "$tool" "$id"; then
+        log_warn "$tool: 找不到 ${id}，請先執行 sync-plugins"
+        continue
+      fi
+      case "$tool" in
+        claude)
+          if ! run_plugin_cmd claude plugin update "$id" --scope "$(plugin_scope)" --json; then
+            plugin_report_cmd_failure "claude: 更新 $id 失敗"
+            failed=1
+            continue
+          fi
+          [[ "$PLUGIN_DRY_RUN" == true ]] && continue
+          local outcome old new
+          outcome=$(echo "$PLUGIN_CMD_OUT" | tail -1 | plugin_js field updateOutcome)
+          old=$(echo "$PLUGIN_CMD_OUT" | tail -1 | plugin_js field oldVersion)
+          new=$(echo "$PLUGIN_CMD_OUT" | tail -1 | plugin_js field newVersion)
+          if [[ "$outcome" == "updated" ]]; then
+            log_ok "claude: $id 已更新 $old → ${new}（重新啟動後生效）"
+          else
+            log_info "claude: $id 已是最新版本"
+          fi
+          ;;
+        codex)
+          # codex 沒有 plugin update：Git 來源的 marketplace 先拉新快照，再重裝
+          if ! csv_has "$upgraded_mps" "$mp"; then
+            run_plugin_cmd codex plugin marketplace upgrade "$mp" --json
+            upgraded_mps=$(csv_add "$upgraded_mps" "$mp")
+          fi
+          if ! run_plugin_cmd codex plugin add "$id" --json; then
+            plugin_report_cmd_failure "codex: 更新 $id 失敗"
+            failed=1
+            continue
+          fi
+          [[ "$PLUGIN_DRY_RUN" == true ]] && continue
+          log_ok "codex: $id 已重新安裝（版本 $(echo "$PLUGIN_CMD_OUT" | plugin_js field version)）"
+          ;;
+        agy)
+          # agy 沒有 update：重裝會覆蓋成新版，並保留停用狀態
+          local target
+          if ! target=$(plugin_agy_target "$id"); then
+            failed=1
+            continue
+          fi
+          if ! run_plugin_cmd agy plugin install "$target"; then
+            plugin_report_cmd_failure "agy: 更新 $id 失敗"
+            failed=1
+            continue
+          fi
+          [[ "$PLUGIN_DRY_RUN" == true ]] && continue
+          log_ok "agy: $id 已重新安裝"
+          ;;
+      esac
+    done
+  done < <(plugins_manifest_plugins)
+
+  echo ""
+  return $failed
+}
+
+adopt_plugins() {
+  plugin_command_prelude "$@" || return 1
+
+  local -a tools=()
+  local tool
+  if [[ -n "$PLUGIN_ARG_TOOLS" ]]; then
+    IFS=',' read -ra tools <<< "$PLUGIN_ARG_TOOLS"
+  else
+    tools=("${PLUGIN_TOOLS[@]}")
+  fi
+
+  local adopted=0 id name source _path _enabled managed
+  for tool in "${tools[@]}"; do
+    if ! plugin_is_known_tool "$tool"; then
+      log_error "不支援的工具: ${tool}（可用: ${PLUGIN_TOOLS[*]}）"
+      return 1
+    fi
+    if [[ -z "$PLUGIN_ARG_TOOLS" ]]; then
+      plugin_tool_configured "$tool" || continue
+    else
+      plugin_tool_usable "$tool" || continue
+    fi
+
+    local -a ids=()
+    if [[ "$tool" == "agy" ]]; then
+      while IFS=$'\t' read -r name source _path _enabled; do
+        [[ -z "$name" ]] && continue
+        if [[ "$source" == antigravity-plugins-* ]]; then
+          ids+=("$name@$source")
+          continue
+        fi
+        # agy 只記名稱：用清單裡同名的 plugin 對應回 marketplace
+        id=$(plugins_manifest_plugins | cut -f1 | awk -F'@' -v n="$name" '$1 == n { print; exit }')
+        if [[ -z "$id" ]]; then
+          log_warn "agy: $name 無法判斷 marketplace（agy 只記名稱），略過；可先用 add-plugin 在其他工具加入同名 plugin"
+          continue
+        fi
+        ids+=("$id")
+      done < <(plugin_agy_rows)
+    else
+      while IFS= read -r id; do
+        [[ -n "$id" ]] && ids+=("$id")
+      done < <(plugin_installed_ids "$tool")
+    fi
+
+    for id in "${ids[@]}"; do
+      managed=$(plugins_manifest_tools "$id")
+      csv_has "$managed" "$tool" && continue
+      if [[ "$PLUGIN_DRY_RUN" == true ]]; then
+        echo "  [dry-run] 收進清單: $tool $id"
+      else
+        plugins_manifest_set_tools "$id" "$(csv_add "$managed" "$tool")"
+        log_ok "$tool: 已收進清單 $id"
+      fi
+      adopted=$((adopted + 1))
+    done
+  done
+
+  echo ""
+  log_info "收進清單 $adopted 筆（只寫清單，不重新安裝）"
+  echo ""
+}
+
+list_plugins() {
+  plugin_command_prelude "$@" || return 1
+
+  local cache
+  cache=$(mktemp -d "${TMPDIR:-/tmp}/ai-global-plugins.XXXXXX")
+  local tool
+  for tool in "${PLUGIN_TOOLS[@]}"; do
+    command -v "$tool" > /dev/null 2>&1 || continue
+    [[ "$PROJECT_MODE" == true ]] && ! plugin_tool_supports_project "$tool" && continue
+    plugin_installed_ids "$tool" > "$cache/$tool"
+  done
+
+  echo -e "${BLUE}受管理（.ai-global/plugins.md）:${NC}"
+  local id tools any=false
+  while IFS=$'\t' read -r id tools; do
+    [[ -z "$id" ]] && continue
+    any=true
+    echo "  $id"
+    local -a list=()
+    IFS=',' read -ra list <<< "$tools"
+    for tool in "${list[@]}"; do
+      if [[ ! -f "$cache/$tool" ]]; then
+        printf "    %-7s %b\n" "$tool" "${GRAY}無法檢查（找不到指令或不支援目前模式）${NC}"
+      elif grep -qxF -- "$(plugin_key_for_tool "$tool" "$id")" "$cache/$tool"; then
+        printf "    %-7s %b\n" "$tool" "${GREEN}已安裝${NC}"
+      else
+        printf "    %-7s %b\n" "$tool" "${YELLOW}缺少（執行 sync-plugins 補裝）${NC}"
+      fi
+    done
+  done < <(plugins_manifest_plugins)
+  [[ "$any" == false ]] && echo "  （無）"
+  echo ""
+
+  echo -e "${BLUE}獨立安裝（ai-global 只顯示，不會移除）:${NC}"
+  any=false
+  for tool in "${PLUGIN_TOOLS[@]}"; do
+    [[ -f "$cache/$tool" ]] || continue
+    local managed_keys="" key others=""
+    while IFS=$'\t' read -r id tools; do
+      csv_has "$tools" "$tool" && managed_keys="$managed_keys
+$(plugin_key_for_tool "$tool" "$id")"
+    done < <(plugins_manifest_plugins)
+    while IFS= read -r key; do
+      [[ -z "$key" ]] && continue
+      echo "$managed_keys" | grep -qxF -- "$key" && continue
+      others="${others:+$others, }$key"
+    done < "$cache/$tool"
+    if [[ -n "$others" ]]; then
+      any=true
+      echo "  $tool: $others"
+    fi
+  done
+  [[ "$any" == false ]] && echo "  （無）"
+  echo ""
+
+  rm -rf "$cache"
+}
+
 # 取得最新 release tag，依序嘗試三種來源，成功即輸出 tag：
 #   1. gh api：走已登入帳號的認證額度
 #   2. GitHub API：有 GITHUB_TOKEN 時帶認證；未認證時每個 IP 每小時只有 60 次
@@ -3177,6 +4211,10 @@ show_interactive_menu() {
         argument=$(prompt_interactive_arg "skill 名稱或分類路徑（user/repo、user/repo/bucket）: ")
         [[ -z "$argument" ]] && { log_error "未輸入 skill 名稱或分類路徑"; return 1; }
         ;;
+      plugin)
+        argument=$(prompt_interactive_arg "plugin（plugin@marketplace）: ")
+        [[ -z "$argument" ]] && { log_error "未輸入 plugin"; return 1; }
+        ;;
       *)
         argument=""
         ;;
@@ -3251,6 +4289,12 @@ main() {
     enable) enable_skill "$arg1" "$RUN_BASE_DIR" ;;
     add-rule) add_rule "$arg1" "$RUN_BASE_DIR" ;;
     add-command) add_command "$arg1" "$RUN_BASE_DIR" ;;
+    list-plugins | -lp | --list-plugins) list_plugins "${args[@]:1}" ;;
+    add-plugin) add_plugin "${args[@]:1}" ;;
+    remove-plugin) remove_plugin "${args[@]:1}" ;;
+    update-plugins) update_plugins "${args[@]:1}" ;;
+    sync-plugins) sync_plugins "${args[@]:1}" ;;
+    adopt-plugins) adopt_plugins "${args[@]:1}" ;;
 
     upgrade | -u | --upgrade) upgrade ;;
     uninstall | --uninstall) uninstall ;;
