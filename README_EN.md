@@ -102,6 +102,12 @@ Note: AI Global only handles tool directories that already exist. It does not cr
 | `ai-global list-rules` `ai-global -lr`   | List global rules                      |
 | `ai-global list-commands` `ai-global -lc`| List global commands                   |
 | `ai-global list-agents` `ai-global -la`  | List global agents                     |
+| `ai-global list-plugins` `ai-global -lp` | List managed and independently installed plugins |
+| `ai-global add-plugin <plugin@mp>`       | Install a plugin into configured tools and record it |
+| `ai-global remove-plugin <plugin@mp>`    | Remove a plugin only from tools ai-global installed it into |
+| `ai-global update-plugins [plugin@mp]`   | Update managed plugins                 |
+| `ai-global sync-plugins`                 | Install plugins missing from the list  |
+| `ai-global adopt-plugins`                | Record independently installed plugins |
 | `ai-global upgrade`                      | Upgrade to latest version              |
 | `ai-global uninstall`                    | Completely remove ai-global            |
 | `ai-global version`                      | Show version                           |
@@ -111,7 +117,7 @@ Note: AI Global only handles tool directories that already exist. It does not cr
 
 ### Project mode
 
-`-p` / `--project` only supports the `update`, `list`, `list-*`, `relink`, `unlink`, and `add-*` commands. When used, it first confirms the current directory is not your home directory, then asks whether to treat the current directory as a project directory.
+`-p` / `--project` only supports the `update`, `list`, `list-*`, `relink`, `unlink`, `add-*`, and plugin commands. When used, it first confirms the current directory is not your home directory, then asks whether to treat the current directory as a project directory.
 
 ```bash
 ai-global -p list
@@ -163,6 +169,37 @@ Skills placed by hand under `v-skills/manual/` have no repository to name, so `r
 Supports `user/repo` or `https://github.com/user/repo` format. Resources will be downloaded to the corresponding subdirectory under `.ai-global/`.
 
 Short aliases are also available: `-ls`, `-lr`, `-lc`, `-la`.
+
+### Plugins
+
+Plugins are supported for Claude Code (`claude`), Codex CLI (`codex`), and Antigravity CLI (`agy`). Unlike skills, plugins can't be shared through symlinks: each tool keeps its own registry with hard-coded absolute paths and caches. So ai-global only records the plugins it manages in `.ai-global/plugins.md`, and installs, updates, and removes them through each tool's own plugin commands, never editing the tools' config files directly.
+
+```bash
+ai-global add-plugin <plugin@marketplace>                 # Install into every configured tool
+ai-global add-plugin <plugin@marketplace> --tool codex,agy # Install into the given tools only
+ai-global add-plugin <plugin@marketplace> --marketplace <owner/repo|git URL|local path>
+ai-global remove-plugin <plugin@marketplace> [--tool claude]
+ai-global update-plugins [plugin@marketplace]
+ai-global sync-plugins [--dry-run]                         # Reinstall from the list on a new machine
+ai-global adopt-plugins [--tool claude]                    # Record already installed plugins
+ai-global list-plugins
+```
+
+- **Managed vs. independent**: plugins you install with a tool's own commands are "independent"; ai-global only lists them and never removes or updates them. Only plugins installed with `add-plugin` are recorded and managed. Use `adopt-plugins` to record existing ones (it only writes the list, no reinstall).
+- **Configured tools**: without `--tool`, ai-global installs into tools whose command exists and whose config directory exists (`~/.claude` or `$CLAUDE_CONFIG_DIR`, `~/.codex` or `$CODEX_HOME`, `~/.gemini`).
+- **Duplicates are reported and skipped**: if the target tool already has the same plugin (for agy, the same name, since agy only records names), or agy already has a plugin from the same repository (e.g. the official `chrome-devtools-plugin` vs. Claude's `chrome-devtools-mcp`), ai-global reports it and skips it without installing or recording it.
+- **Marketplace source**: taken from `--marketplace`, then the list's `marketplace|` line, then a marketplace of the same name already registered in Claude or Codex. agy can't add custom marketplaces, so ai-global clones the source into `~/.ai-global/plugin-sources/` and installs from the directory (agy converts Claude-format plugins itself); agy's built-in `antigravity-plugins-*` marketplaces are installed directly.
+- **Updates**: Claude uses `plugin update` (takes effect after restart); Codex has no plugin update, so ai-global runs `marketplace upgrade` and reinstalls; agy reinstalls over the existing copy and keeps its disabled state.
+- **Project mode**: only Claude has a project scope (`--scope project`, written to `.claude/settings.json`); Codex and agy are skipped. The list lives in the project's `.ai-global/plugins.md`.
+- **`--dry-run`**: available on every command that changes something; it only prints the commands.
+- `node` is required to parse the tools' JSON output.
+
+List format (editable by hand; lines starting with `#` are comments):
+
+```
+marketplace|<name>|<source>
+plugin|<plugin@marketplace>|<tools ai-global installed it into, comma-separated>
+```
 
 ## How it works
 

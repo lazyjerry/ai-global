@@ -102,6 +102,12 @@ ai-global update
 | `ai-global list-rules` `ai-global -lr`   | 列出全域 rules                   |
 | `ai-global list-commands` `ai-global -lc`| 列出全域 commands                |
 | `ai-global list-agents` `ai-global -la`  | 列出全域 agents                  |
+| `ai-global list-plugins` `ai-global -lp` | 列出受管理與獨立安裝的 plugin    |
+| `ai-global add-plugin <plugin@mp>`       | 安裝 plugin 到有設定的工具並記入清單 |
+| `ai-global remove-plugin <plugin@mp>`    | 只從 ai-global 裝過的工具移除 plugin |
+| `ai-global update-plugins [plugin@mp]`   | 更新受管理的 plugin              |
+| `ai-global sync-plugins`                 | 依清單補裝缺少的 plugin          |
+| `ai-global adopt-plugins`                | 把獨立安裝的 plugin 收進清單     |
 | `ai-global upgrade`                      | 升級到最新版本                   |
 | `ai-global uninstall`                    | 完整解除安裝                     |
 | `ai-global version`                      | 顯示版本號                       |
@@ -111,7 +117,7 @@ ai-global update
 
 ### 專案模式
 
-`-p` / `--project` 只支援 `update`、`list`、`list-*`、`relink`、`unlink`、`add-*` 指令。使用時會先確認目前目錄不是家目錄，並詢問是否把目前目錄視為專案目錄。
+`-p` / `--project` 只支援 `update`、`list`、`list-*`、`relink`、`unlink`、`add-*` 與 plugin 指令。使用時會先確認目前目錄不是家目錄，並詢問是否把目前目錄視為專案目錄。
 
 ```bash
 ai-global -p list
@@ -163,6 +169,37 @@ ai-global list-agents                 # 列出 agents
 支援 `user/repo` 或 `https://github.com/user/repo` 格式，資源將被下載至 `.ai-global/` 對應子目錄。
 
 也可使用短指令：`-ls`、`-lr`、`-lc`、`-la`。
+
+### Plugins
+
+支援 Claude Code（`claude`）、Codex CLI（`codex`）、Antigravity CLI（`agy`）的 plugin。plugin 不能像 skills 一樣用 symlink 共用：各工具都有自己的登記檔，裡面寫死了絕對路徑與快取。所以 ai-global 只用 `.ai-global/plugins.md` 記錄自己管理的 plugin，安裝、更新、移除一律呼叫各工具自己的 plugin 指令，不直接改各工具的設定檔。
+
+```bash
+ai-global add-plugin <plugin@marketplace>                 # 裝到所有有設定的工具
+ai-global add-plugin <plugin@marketplace> --tool codex,agy # 只裝到指定工具
+ai-global add-plugin <plugin@marketplace> --marketplace <owner/repo|git URL|本機路徑>
+ai-global remove-plugin <plugin@marketplace> [--tool claude]
+ai-global update-plugins [plugin@marketplace]
+ai-global sync-plugins [--dry-run]                         # 換新機器後依清單補裝
+ai-global adopt-plugins [--tool claude]                    # 把已安裝的 plugin 收進清單
+ai-global list-plugins
+```
+
+- **受管理與獨立安裝**：用各工具原生指令自己裝的 plugin 是「獨立安裝」，ai-global 只顯示、不會移除或更新；`add-plugin` 裝上的才記進清單、受 ai-global 管理。要把既有的收進來用 `adopt-plugins`（只寫清單，不重裝）。
+- **有設定的工具**：沒帶 `--tool` 時，裝到指令存在、設定目錄也存在的工具（`~/.claude` 或 `$CLAUDE_CONFIG_DIR`、`~/.codex` 或 `$CODEX_HOME`、`~/.gemini`）。
+- **重複會提示並略過**：目標工具已經裝了同一個 plugin（agy 只記名稱，同名就算）、或 agy 裡已有來自同一個 repository 的 plugin（例如官方的 `chrome-devtools-plugin` 與 Claude 的 `chrome-devtools-mcp`），會提示並略過，不安裝也不記入清單。
+- **marketplace 來源**：依序取 `--marketplace`、清單的 `marketplace|` 行、Claude 或 Codex 已登記的同名 marketplace。agy 不能自訂 marketplace，ai-global 會把來源 clone 到 `~/.ai-global/plugin-sources/` 再從目錄安裝（Claude 格式的 plugin 由 agy 自動轉換）；agy 內建的 `antigravity-plugins-*` 直接安裝。
+- **更新**：Claude 用 `plugin update`（重新啟動後生效）；Codex 沒有 plugin update，先 `marketplace upgrade` 再重裝；agy 重裝覆蓋，保留停用狀態。
+- **專案模式**：只有 Claude 有專案範圍（`--scope project`，寫入 `.claude/settings.json`）；Codex 與 agy 會略過。清單放在專案的 `.ai-global/plugins.md`。
+- **`--dry-run`**：變更類指令都可加，只列出要執行的指令。
+- 需要 `node` 解析各工具的 JSON 輸出。
+
+清單格式（可手動編輯，`#` 開頭為註解）：
+
+```
+marketplace|<名稱>|<來源>
+plugin|<plugin@marketplace>|<由 ai-global 裝上的工具，逗號分隔>
+```
 
 ## 運作原理
 
