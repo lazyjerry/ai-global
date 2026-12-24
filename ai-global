@@ -17,7 +17,7 @@ declare -a KNOWN_PATTERNS=(
   ".agents|codex|Codex CLI|AGENTS.md|.|.|skills|agents|\\033[38;5;9m"
   ".copilot|copilot|Copilot CLI|copilot-instructions.md|.|.|skills|agents|\\033[38;5;45m"
   ".gemini|agy|Antigravity CLI|GEMINI.md|.|.|config/skills|.|\\033[38;5;214m"
-  ".config/opencode|opencode|OpenCode|AGENTS.md|.|commands|skills|agents|\\033[38;5;225m"
+  ".config/opencode|opencode|OpenCode|AGENTS.md|.|commands|skills|.|\\033[38;5;225m"
   ".pi/agent|pi|Pi|AGENTS.md|.|prompts|skills|.|\\033[38;5;141m"
 )
 
@@ -28,7 +28,7 @@ declare -a PROJECT_KNOWN_PATTERNS=(
   ".agents|codex-skills|Codex Skills|.|.|.|skills|.|\\033[38;5;9m"
   ".github|copilot|Copilot CLI|copilot-instructions.md|instructions|prompts|skills|agents|\\033[38;5;45m"
   ".gemini|agy|Antigravity CLI|GEMINI.md|.agents/rules|.|.|.|\\033[38;5;214m"
-  ".opencode|opencode|OpenCode|AGENTS.md|.|commands|skills|agents|\\033[38;5;225m"
+  ".opencode|opencode|OpenCode|AGENTS.md|.|commands|skills|.|\\033[38;5;225m"
   ".pi|pi|Pi|.|.|prompts|skills|.|\\033[38;5;141m"
 )
 
