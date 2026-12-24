@@ -138,7 +138,7 @@ Project mode has its own tool directory mapping to avoid applying the global con
 | Codex Skills | `.agents/skills/` |
 | Copilot CLI | `.github/copilot-instructions.md`, `.github/instructions/`, `.github/prompts/` |
 | Antigravity CLI | `.gemini/GEMINI.md`, `.gemini/.agents/rules/` |
-| OpenCode | `.opencode/AGENTS.md`, `.opencode/commands/`, `.opencode/skills/`, `.opencode/agents/` |
+| OpenCode | `.opencode/AGENTS.md`, `.opencode/commands/`, `.opencode/skills/` |
 | Pi | `.pi/prompts/`, `.pi/skills/` (pi reads `AGENTS.md` from the project root directly) |
 
 ### Add resources
@@ -275,8 +275,10 @@ When you run `ai-global`, it merges items from all tools by filename:
 | Codex CLI      | `codex`       |     ✓     |       |          |        |   ✓    |
 | Copilot CLI    | `copilot`     |     ✓     |       |          |   ✓    |   ✓    |
 | Antigravity CLI | `agy`        |     ✓     |       |          |   ✓    |        |
-| OpenCode       | `opencode`    |     ✓     |       |    ✓     |   ✓    |   ✓    |
+| OpenCode       | `opencode`    |     ✓     |       |    ✓     |   ✓    |        |
 | Pi             | `pi`          |     ✓     |       |    ✓     |   ✓    |        |
+
+OpenCode does not get the Agents link: the shared agent files use the Claude Code format, where `tools` is a string, while OpenCode expects an object and refuses to start with `Configuration is invalid`. Links created by 2.12.0 or earlier are not removed automatically; after upgrading, delete the `~/.config/opencode/agents` symlink yourself (`.opencode/agents` in project mode). This removes only the link, not the shared agent files.
 
 ## Uninstall
 

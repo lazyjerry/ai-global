@@ -138,7 +138,7 @@ ai-global -p add-skill <user/repo>
 | Codex Skills | `.agents/skills/` |
 | Copilot CLI | `.github/copilot-instructions.md`、`.github/instructions/`、`.github/prompts/` |
 | Antigravity CLI | `.gemini/GEMINI.md`、`.gemini/.agents/rules/` |
-| OpenCode | `.opencode/AGENTS.md`、`.opencode/commands/`、`.opencode/skills/`、`.opencode/agents/` |
+| OpenCode | `.opencode/AGENTS.md`、`.opencode/commands/`、`.opencode/skills/` |
 | Pi | `.pi/prompts/`、`.pi/skills/`（`AGENTS.md` 由 pi 從專案根目錄讀取，不另建） |
 
 ### 新增資源
@@ -289,8 +289,10 @@ anthropics/skills/pdf
 | Codex CLI      | `codex`       |     ✓     |       |          |        |   ✓    |
 | Copilot CLI    | `copilot`     |     ✓     |       |          |   ✓    |   ✓    |
 | Antigravity CLI | `agy`        |     ✓     |       |          |   ✓    |        |
-| OpenCode       | `opencode`    |     ✓     |       |    ✓     |   ✓    |   ✓    |
+| OpenCode       | `opencode`    |     ✓     |       |    ✓     |   ✓    |        |
 | Pi             | `pi`          |     ✓     |       |    ✓     |   ✓    |        |
+
+OpenCode 不連結 Agents：共用的 agent 檔是 Claude Code 格式，`tools` 寫成字串，OpenCode 要的是物件，讀到會報 `Configuration is invalid` 而無法啟動。2.12.0 及更早版本建立的連結不會自動移除，升級後請手動刪除 `~/.config/opencode/agents`（專案模式是 `.opencode/agents`）這個 symlink，只刪連結，不會動到共用的 agent 檔。
 
 ## 解除安裝
 
